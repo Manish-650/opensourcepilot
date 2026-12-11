@@ -1,0 +1,25 @@
+# OpenSourcePilot settings. Every key is optional; missing keys use the defaults in
+# src/opensourcepilot/config.py. Unknown keys are rejected to catch typos.
+
+# GitHub topics used to find candidate repositories (used from Stage 2).
+search_topics:
+  - python
+  - machine-learning
+
+# Labels that mark newcomer-friendly issues.
+labels:
+  - good first issue
+  - help wanted
+
+# Ignore issues opened more than this many days ago.
+max_issue_age_days: 90
+
+# Maximum number of issues reported per daily run.
+daily_result_limit: 20
+
+# Only report issues with a score (0..1) at or above this value.
+score_threshold: 0.5
+
+# Local paths (git-ignored).
+cache_dir: data/cache
+db_path: data/opensourcepilot.db

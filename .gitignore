@@ -1,1 +1,18 @@
+# Python environment and tooling
 .venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# Secrets: never commit real credentials
+.env
+
+# Local data
+data/cache/
+*.db
+# The main project database may be committed in a later stage
+!data/opensourcepilot.db
