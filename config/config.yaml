@@ -1,24 +1,70 @@
 # OpenSourcePilot settings. Every key is optional; missing keys use the defaults in
 # src/opensourcepilot/config.py. Unknown keys are rejected to catch typos.
 
-# GitHub topics used to find candidate repositories (used from Stage 2).
+# Free-text phrases searched in issue titles/bodies (GitHub issue search has no topic: filter).
+# They also count towards the baseline's topic relevance.
 search_topics:
-  - python
-  - machine-learning
+  - machine learning
+  - deep learning
+  - nlp
+  - computer vision
+  - mlops
+  - data science
+  - pytorch
+  - tensorflow
+  - scikit-learn
 
-# Labels that mark newcomer-friendly issues.
+# Extra words that count towards topic relevance (used for scoring only, not searched).
+topic_keywords:
+  - torch
+  - model
+  - training
+  - dataset
+  - transformer
+  - embedding
+  - neural
+  - inference
+  - tokenizer
+  - classifier
+
+# Repository language used in the search query.
+language: python
+
+# Labels that mark newcomer-friendly issues. One search query runs per label.
 labels:
   - good first issue
   - help wanted
 
+# Labels that earn full label points in the baseline; other labels above earn half.
+strong_labels:
+  - good first issue
+  - first-timers-only
+  - beginner
+  - easy
+
 # Ignore issues opened more than this many days ago.
 max_issue_age_days: 90
+
+# Skip issues whose body is shorter than this many characters.
+min_body_chars: 80
+
+# Pages (100 results each) fetched per search query. Search allows 30 requests/minute.
+search_max_pages: 2
 
 # Maximum number of issues reported per daily run.
 daily_result_limit: 20
 
 # Only report issues with a score (0..1) at or above this value.
 score_threshold: 0.5
+
+# Heuristic baseline: points per component. Must sum to 100.
+baseline_weights:
+  topic: 20
+  labels: 20
+  clarity: 20
+  recency: 15
+  repo_activity: 15
+  scope: 10
 
 # Local paths (git-ignored).
 cache_dir: data/cache

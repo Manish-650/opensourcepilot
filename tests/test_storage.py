@@ -4,7 +4,7 @@ from dataclasses import replace
 import pytest
 
 from opensourcepilot import storage
-from opensourcepilot.models import Issue, ScoredIssue
+from opensourcepilot.models import Issue, Repo, ScoredIssue, SkippedIssue
 
 
 def make_issue(**overrides) -> Issue:
@@ -36,7 +36,7 @@ def count(conn, table: str) -> int:
 
 def test_connect_creates_all_tables(conn):
     names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert {"issues", "scores", "scan_runs", "feedback"} <= names
+    assert {"issues", "scores", "scan_runs", "feedback", "repos", "skipped_issues"} <= names
 
 
 def test_upsert_same_issue_twice_keeps_one_row(conn):
@@ -122,3 +122,70 @@ def test_feedback_is_saved(conn):
 def test_foreign_keys_are_enforced(conn):
     with pytest.raises(sqlite3.IntegrityError):
         storage.add_feedback(conn, 999, "useful")  # no such issue
+
+
+def test_find_issue_by_repo_and_number_ignores_case(conn):
+    storage.upsert_issue(conn, make_issue())
+    assert storage.find_issue(conn, "Octo/Repo", 7).github_id == 111
+    assert storage.find_issue(conn, "octo/repo", 8) is None
+
+
+def test_known_issue_ids(conn):
+    storage.upsert_issue(conn, make_issue(github_id=1))
+    storage.upsert_issue(conn, make_issue(github_id=2))
+    assert storage.known_issue_ids(conn) == {1, 2}
+
+
+def test_repo_upsert_and_get(conn):
+    storage.upsert_repo(conn, Repo("octo/repo", 10, "2026-12-01T00:00:00Z", False))
+    storage.upsert_repo(conn, Repo("octo/repo", 25, None, True))
+    assert storage.get_repo(conn, "octo/repo") == Repo("octo/repo", 25, None, True)
+    assert count(conn, "repos") == 1
+    assert storage.get_repo(conn, "nobody/here") is None
+
+
+def test_top_scores_uses_latest_run_and_open_issues_only(conn):
+    good, closed = make_issue(github_id=1), make_issue(github_id=2, state="closed")
+    other = make_issue(github_id=3)
+    for issue in (good, closed, other):
+        storage.upsert_issue(conn, issue)
+    run1 = storage.start_scan_run(conn)
+    storage.save_score(conn, ScoredIssue(good, 0.9, "rule_baseline_v1"), run1.id)
+    storage.save_score(conn, ScoredIssue(closed, 0.95, "rule_baseline_v1"), run1.id)
+    storage.save_score(conn, ScoredIssue(other, 0.5, "rule_baseline_v1"), run1.id)
+    storage.save_score(conn, ScoredIssue(other, 0.99, "lgbm_v1"), run1.id)  # other model
+    run2 = storage.start_scan_run(conn)
+    storage.save_score(conn, ScoredIssue(good, 0.3, "rule_baseline_v1"), run2.id)
+
+    ranked = storage.top_scores(conn, "rule_baseline_v1")
+    assert [(r["issue"].github_id, r["score"]) for r in ranked] == [(3, 0.5), (1, 0.3)]
+    assert storage.latest_score(conn, 1, "rule_baseline_v1")["score"] == 0.3
+
+
+def test_skips_and_stats(conn):
+    storage.upsert_issue(conn, make_issue())
+    run = storage.start_scan_run(conn)
+    storage.save_score(conn, ScoredIssue(make_issue(), 0.8, "rule_baseline_v1"), run.id)
+    storage.save_skips(
+        conn,
+        [
+            SkippedIssue(5, "a/b", 1, "t", "too_old", "opened 100 days ago"),
+            SkippedIssue(6, "a/b", 2, "t", "too_old"),
+            SkippedIssue(7, "a/b", 3, "t", "pull_request"),
+        ],
+        run.id,
+    )
+    storage.finish_scan_run(conn, run)
+
+    stats = storage.get_stats(conn, "rule_baseline_v1")
+    assert stats["issues"] == 1 and stats["scored_issues"] == 1
+    assert stats["score_median"] == 0.8
+    assert stats["last_run"]["status"] == "ok"
+    assert stats["last_run_skips"] == {"too_old": 2, "pull_request": 1}
+
+
+def test_stats_on_empty_database(conn):
+    stats = storage.get_stats(conn, "rule_baseline_v1")
+    assert stats["issues"] == 0
+    assert stats["last_run"] is None
+    assert stats["score_median"] is None

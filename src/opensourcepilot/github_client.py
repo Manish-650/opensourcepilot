@@ -68,6 +68,8 @@ class GitHubClient:
         self._now = now
         self.has_token = token is not None
         self.warnings: list[str] = []
+        # Requests that actually went to the network (cache hits don't count).
+        self.requests_sent = 0
         # Set when a successful response says we have 0 requests left; we then wait
         # (or stop) before sending the next request instead of hitting a 403.
         self._exhausted_until: float | None = None
@@ -169,6 +171,7 @@ class GitHubClient:
         for attempt in range(self.max_retries + 1):
             self._wait_if_exhausted()
             response = self._http.get(url)  # the only network call in this class
+            self.requests_sent += 1
 
             if response.status_code in RATE_LIMIT_STATUSES:
                 wait = self._rate_limit_wait(response)

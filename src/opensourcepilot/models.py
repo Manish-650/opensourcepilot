@@ -34,6 +34,28 @@ class ScoredIssue:
 
 
 @dataclass
+class Repo:
+    """A snapshot of a repository's activity, taken when we scanned it."""
+
+    full_name: str  # e.g. "pandas-dev/pandas"
+    stars: int
+    pushed_at: str | None  # last push to any branch; None if GitHub didn't say
+    archived: bool
+
+
+@dataclass
+class SkippedIssue:
+    """A search result we decided not to keep, and why."""
+
+    github_id: int
+    repo_full_name: str
+    number: int
+    title: str  # untrusted text from GitHub
+    reason: str  # short code, e.g. "pull_request", "too_old", "body_too_short"
+    detail: str = ""  # human-readable extra info, e.g. "body has 12 chars (min 80)"
+
+
+@dataclass
 class ScanRun:
     started_at: str
     id: int | None = None  # assigned by the database

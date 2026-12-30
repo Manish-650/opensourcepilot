@@ -5,16 +5,19 @@ Tables:
   scan_runs  one row per scan, with its status and any warnings
   scores     one row per (issue, run, model): keeps score history across runs
   feedback   the owner's judgement of an issue, for later training/evaluation
+  repos      a snapshot of each repo's stars / last push, refreshed on each scan
+  skipped_issues  search results a scan did not keep, with the reason (one row per run)
 
 Lists (labels, reasons, warnings) are stored as JSON text to keep the schema simple.
 """
 
 import json
 import sqlite3
+import statistics
 from datetime import UTC, datetime
 from pathlib import Path
 
-from opensourcepilot.models import Issue, ScanRun, ScoredIssue
+from opensourcepilot.models import Issue, Repo, ScanRun, ScoredIssue, SkippedIssue
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS issues (
@@ -58,6 +61,24 @@ CREATE TABLE IF NOT EXISTS feedback (
     label           TEXT NOT NULL,   -- e.g. "useful", "not_useful", "merged"
     note            TEXT NOT NULL DEFAULT '',
     created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS repos (
+    full_name  TEXT PRIMARY KEY,
+    stars      INTEGER NOT NULL,
+    pushed_at  TEXT,
+    archived   INTEGER NOT NULL,          -- 0 or 1 (SQLite has no boolean type)
+    fetched_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS skipped_issues (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    scan_run_id    INTEGER NOT NULL REFERENCES scan_runs(id),
+    github_id      INTEGER NOT NULL,      -- not a foreign key: skipped issues aren't stored
+    repo_full_name TEXT NOT NULL,
+    number         INTEGER NOT NULL,
+    reason         TEXT NOT NULL,
+    detail         TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -122,10 +143,7 @@ def upsert_issue(conn: sqlite3.Connection, issue: Issue) -> None:
     conn.commit()
 
 
-def get_issue(conn: sqlite3.Connection, github_id: int) -> Issue | None:
-    row = conn.execute("SELECT * FROM issues WHERE github_id = ?", (github_id,)).fetchone()
-    if row is None:
-        return None
+def _row_to_issue(row: sqlite3.Row) -> Issue:
     return Issue(
         github_id=row["github_id"],
         repo_full_name=row["repo_full_name"],
@@ -137,6 +155,56 @@ def get_issue(conn: sqlite3.Connection, github_id: int) -> Issue | None:
         state=row["state"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+    )
+
+
+def get_issue(conn: sqlite3.Connection, github_id: int) -> Issue | None:
+    row = conn.execute("SELECT * FROM issues WHERE github_id = ?", (github_id,)).fetchone()
+    return None if row is None else _row_to_issue(row)
+
+
+def find_issue(conn: sqlite3.Connection, repo_full_name: str, number: int) -> Issue | None:
+    """Look up an issue by "owner/repo" and number. Repo names are case-insensitive on GitHub."""
+    row = conn.execute(
+        "SELECT * FROM issues WHERE lower(repo_full_name) = lower(?) AND number = ?",
+        (repo_full_name, number),
+    ).fetchone()
+    return None if row is None else _row_to_issue(row)
+
+
+def known_issue_ids(conn: sqlite3.Connection) -> set[int]:
+    """github_id of every stored issue, so discovery can skip ones we already have."""
+    return {row[0] for row in conn.execute("SELECT github_id FROM issues")}
+
+
+# --- repos ----------------------------------------------------------------
+
+
+def upsert_repo(conn: sqlite3.Connection, repo: Repo) -> None:
+    conn.execute(
+        """
+        INSERT INTO repos (full_name, stars, pushed_at, archived, fetched_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(full_name) DO UPDATE SET
+            stars      = excluded.stars,
+            pushed_at  = excluded.pushed_at,
+            archived   = excluded.archived,
+            fetched_at = excluded.fetched_at
+        """,
+        (repo.full_name, repo.stars, repo.pushed_at, int(repo.archived), utc_now()),
+    )
+    conn.commit()
+
+
+def get_repo(conn: sqlite3.Connection, full_name: str) -> Repo | None:
+    row = conn.execute("SELECT * FROM repos WHERE full_name = ?", (full_name,)).fetchone()
+    if row is None:
+        return None
+    return Repo(
+        full_name=row["full_name"],
+        stars=row["stars"],
+        pushed_at=row["pushed_at"],
+        archived=bool(row["archived"]),
     )
 
 
@@ -208,6 +276,103 @@ def score_history(conn: sqlite3.Connection, github_id: int) -> list[dict]:
         (github_id,),
     ).fetchall()
     return [{**dict(row), "reasons": json.loads(row["reasons"])} for row in rows]
+
+
+def latest_score(conn: sqlite3.Connection, github_id: int, model_name: str) -> dict | None:
+    """The most recent score for one issue from one model, or None if never scored."""
+    row = conn.execute(
+        """
+        SELECT scan_run_id, model_name, score, reasons, created_at
+        FROM scores WHERE issue_github_id = ? AND model_name = ?
+        ORDER BY scan_run_id DESC LIMIT 1
+        """,
+        (github_id, model_name),
+    ).fetchone()
+    if row is None:
+        return None
+    return {**dict(row), "reasons": json.loads(row["reasons"])}
+
+
+def top_scores(conn: sqlite3.Connection, model_name: str) -> list[dict]:
+    """Every open issue's latest score from `model_name`, best first.
+
+    Each item is {"issue": Issue, "score": float, "reasons": [...]}. Ties are broken by
+    newest issue first, then github_id, so the order is always the same.
+    """
+    rows = conn.execute(
+        """
+        SELECT i.*, s.score, s.reasons AS score_reasons
+        FROM scores s JOIN issues i ON i.github_id = s.issue_github_id
+        WHERE s.model_name = ?
+          AND i.state = 'open'
+          AND s.scan_run_id = (
+              SELECT MAX(s2.scan_run_id) FROM scores s2
+              WHERE s2.issue_github_id = s.issue_github_id AND s2.model_name = s.model_name
+          )
+        ORDER BY s.score DESC, i.created_at DESC, i.github_id
+        """,
+        (model_name,),
+    ).fetchall()
+    return [
+        {
+            "issue": _row_to_issue(row),
+            "score": row["score"],
+            "reasons": json.loads(row["score_reasons"]),
+        }
+        for row in rows
+    ]
+
+
+# --- skipped issues ---------------------------------------------------------
+
+
+def save_skips(conn: sqlite3.Connection, skips: list[SkippedIssue], scan_run_id: int) -> None:
+    conn.executemany(
+        """
+        INSERT INTO skipped_issues (scan_run_id, github_id, repo_full_name, number, reason, detail)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        [(scan_run_id, s.github_id, s.repo_full_name, s.number, s.reason, s.detail) for s in skips],
+    )
+    conn.commit()
+
+
+# --- stats ------------------------------------------------------------------
+
+
+def get_stats(conn: sqlite3.Connection, model_name: str) -> dict:
+    """Summary numbers for the `stats` command. Only counts what is actually stored."""
+
+    def scalar(sql: str, params: tuple = ()) -> int:
+        return conn.execute(sql, params).fetchone()[0]
+
+    last_run = conn.execute("SELECT * FROM scan_runs ORDER BY id DESC LIMIT 1").fetchone()
+    skip_counts: dict[str, int] = {}
+    if last_run is not None:
+        for row in conn.execute(
+            """
+            SELECT reason, COUNT(*) AS n FROM skipped_issues WHERE scan_run_id = ?
+            GROUP BY reason ORDER BY n DESC, reason
+            """,
+            (last_run["id"],),
+        ):
+            skip_counts[row["reason"]] = row["n"]
+
+    scores = [item["score"] for item in top_scores(conn, model_name)]
+    return {
+        "issues": scalar("SELECT COUNT(*) FROM issues"),
+        "open_issues": scalar("SELECT COUNT(*) FROM issues WHERE state = 'open'"),
+        "repos": scalar("SELECT COUNT(*) FROM repos"),
+        "scan_runs": scalar("SELECT COUNT(*) FROM scan_runs"),
+        "scored_issues": len(scores),
+        "score_min": min(scores) if scores else None,
+        "score_median": statistics.median(scores) if scores else None,
+        "score_max": max(scores) if scores else None,
+        "last_run": None
+        if last_run is None
+        else {**dict(last_run), "warnings": json.loads(last_run["warnings"])},
+        "last_run_skips": skip_counts,
+    }
 
 
 # --- feedback -------------------------------------------------------------
